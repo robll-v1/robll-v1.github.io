@@ -2,7 +2,8 @@ baseURL = 'https://robll-v1.github.io/'
 languageCode = 'zh-Hans'
 title = 'robllの代码小岛'
 theme = 'hugo-theme-stack'
-paginate = 10
+[pagination]
+pagerSize = 10
 ignoreLogs = ['warning-goldmark-raw-html']
 
 [params]
