@@ -7,9 +7,9 @@ tags: ["MatrixOne", "WAL", "Recovery", "Cancellation"]
 description: "4.2-dev 的 WAL Replay 在多条目记录取消时可能永久阻塞。根因不只是 channel 已满，还包括 entry 所有权、完成屏障和失败 replay 后的写入准入。"
 ---
 
-在 `4.2-dev` 上取消一次多条目 WAL Replay（预写日志回放），两条 entry（日志条目）的记录在 20 次实验里有 11 次超过 250ms 没有返回；20、21、22、50 条 entry 的记录则全部复现了阻塞。
+在 `4.2-dev` 上取消一次多条目 WAL Replay，两条 entry的记录在 20 次实验里有 11 次超过 250ms 没有返回；20、21、22、50 条 entry 的记录则全部复现了阻塞。
 
-我一开始以为只是 `applyC`（回放生产者向应用消费者传递 entry 的队列）满了，生产者卡在发送端。但两条 entry 也会卡住，说明问题不止一个。继续对堆栈后，一个现场阻塞在 `applyC <- e`，另一个阻塞在 `lastScheduled.WaitDone()`。
+我一开始以为只是传递 entry 的 `applyC` 队列满了，生产者卡在发送端。但两条 entry 也会卡住，说明问题不止一个。继续对堆栈后，一个现场阻塞在 `applyC <- e`，另一个阻塞在 `lastScheduled.WaitDone()`。
 
 [PR #34326](https://github.com/matrixorigin/matrixone/pull/34326) 修的是这两条路径背后的同一套生命周期：取消后，entry 由谁完成、由谁释放，以及失败的 replay 能不能继续接受写入。
 
@@ -21,7 +21,7 @@ description: "4.2-dev 的 WAL Replay 在多条目记录取消时可能永久阻�
 applyC <- e
 ```
 
-`applyC` 容量是 20。条目较多时，消费者退出后，生产者会永远卡在发送端。只有两条 entry 时，发送可能都结束了，但队列里还有 entry 没有调用完成和释放，EOF 或 DSN（这里指日志条目的序列号）缺口处的完成屏障就会一直等最后一个 entry。
+`applyC` 容量是 20。条目较多时，消费者退出后，生产者会永远卡在发送端。只有两条 entry 时，发送可能都结束了，但队列里还有 entry 没有调用完成和释放，EOF 或 DSN 缺口处的完成屏障就会一直等最后一个 entry。DSN 是日志条目的序列号。
 
 所以，只给发送端补一个 `select ctx.Done()` 并不能解决问题。即使生产者能退出，已经入队的 entry 仍然没人完成，`WaitDone()` 还是不会返回。
 
@@ -44,14 +44,14 @@ applyC <- e
 
 `applyC` 的关闭由可防 panic 的 `sync.OnceFunc` 管理，也就是多条结束路径共用一个只执行一次的关闭函数，避免正常结束、取消和 panic 重复 close。
 
-消费者不再看到取消就立即离开，而是继续 drain（排空：把队列里已经移交的 entry 处理完），直到生产者关闭 `applyC`。每个已经接管的 entry 都按同样顺序处理：
+消费者不再看到取消就立即离开，而是继续排空 `applyC`，把队列里已经移交的 entry 处理完，直到生产者关闭这个队列。每个已经接管的 entry 都按同样顺序处理：
 
 ```text
 DoneWithErr(err) 一次
 Entry.Free() 一次
 ```
 
-已经开始的 apply handler（应用回调）仍保留原来的 `onApplied` 和计数语义。EOF 处等待 worker join（汇合：等待应用 worker 全部退出）；DSN 缺口改用 record 内部的 apply-completion channel（单条记录的应用完成信号），不再依赖那个可能被 `GroupError` 卡住的公开 `WaitDone()`。
+已经开始的 apply 回调仍保留原来的 `onApplied` 和计数语义。EOF 处等待应用 worker 全部退出；DSN 缺口改用 record 内部的应用完成信号，不再依赖那个可能被 `GroupError` 卡住的公开 `WaitDone()`。
 
 修复后的所有权和结束顺序是：
 
@@ -69,9 +69,9 @@ producer 或 apply callback panic 时，子 context 会被取消，队列继续�
 
 ## 失败 replay 后开放写入，会绕过恢复边界
 
-排查取消时，我还发现 write-mode replay 即使取消、失败或 panic，也可能在 DSN 初始化未完成时发布 writable state（可写状态）。后续 `Append` 因此可能从 DSN 1 重新开始，覆盖原有序列语义。
+排查取消时，我还发现 write-mode replay 即使取消、失败或 panic，也可能在 DSN 初始化未完成时发布可写状态。后续 `Append` 因此可能从 DSN 1 重新开始，覆盖原有序列语义。
 
-最终把 replay outcome 作为一次性结果发布，再关闭 `ReplayWaitC()`。write admission（写入准入：决定实例能否接受后续 `Append` 的检查）除了要求 replay 已完成且处于 write mode，还必须检查结果错误为空：
+最终把 replay outcome 作为一次性结果发布，再关闭 `ReplayWaitC()`。write admission 用来决定实例能否接受后续 `Append`。现在除了要求 replay 已完成且处于 write mode，还必须检查结果错误为空：
 
 ```go
 return state != nil && state.done && state.err == nil &&

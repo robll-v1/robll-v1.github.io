@@ -39,7 +39,7 @@ MySQL 8.0 的规则是：只有函数索引部分才由 `Expression` 返回解�
 
 ## 一行修改改变了规划结果的哪个分支
 
-MatrixOne 的 planner（规划器）会把 `SHOW INDEX` 转成一条内部查询。顺着这条路径，我在 `buildShowIndex` 中看到：
+MatrixOne 的 planner 会把 `SHOW INDEX` 转成一条内部查询。顺着这条路径，我在 `buildShowIndex` 中看到：
 
 ```sql
 if(hidden_generated,

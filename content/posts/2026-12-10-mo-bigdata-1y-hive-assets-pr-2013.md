@@ -9,7 +9,7 @@ description: "Query 1Y 的 Hive Partition 用例在四个 SQL 文件缺失时仍
 
 `Query 1Y / 16 Hive Partition` 是 Big Data 回归中的 Hive 分区测试任务。它只用了约 **7 秒**就报告 `success`，日志里却连续出现四次 `case path not exists`，也就是“用例路径不存在”。
 
-我先把三次定时运行的日志对齐，而不是猜 Hive 为什么这么快。结果很明确：测试矩阵声明了五个 SQL 文件，实际只执行了 `24_external_hive_parquet_issues.sql`，另外四个文件早已不存在。测试矩阵是本次运行要执行的用例配置列表；文件缺失没有使任务失败，形成了“假绿”（false green）——预期覆盖没有完成，任务却报告成功。
+我先把三次定时运行的日志对齐，而不是猜 Hive 为什么这么快。结果很明确：测试矩阵声明了五个 SQL 文件，实际只执行了 `24_external_hive_parquet_issues.sql`，另外四个文件早已不存在。测试矩阵是本次运行要执行的用例配置列表；文件缺失没有使任务失败，形成了假绿：预期覆盖没有完成，任务却报告成功。
 
 [PR #2013](https://github.com/matrixorigin/mo-nightly-regression/pull/2013) 修复了这个假绿。修改不是只换文件名，我先后补了三次校验范围，直到“预检的文件集合”和“执行器真正看到的文件集合”一致。
 
@@ -21,7 +21,7 @@ description: "Query 1Y 的 Hive Partition 用例在四个 SQL 文件缺失时仍
 04_QUERIES/26_external_hive_partition_2000_large.sql
 ```
 
-新文件有 **36 条语句**，覆盖 6 条 `HIVE_SCAN`（扫描 Hive 数据）、12 条 `HIVE_PRUNE`（跳过无需读取的数据）、8 条 `HIVE_FILEPATH`（处理文件路径）和 10 条 `HIVE_AGG`（聚合查询），同时保留了标准结果（golden result）。golden result 是预先确认的正确输出，用来和执行结果比较。资产已经合并，测试矩阵却一直引用旧名字。
+新文件有 **36 条语句**，覆盖 6 条 `HIVE_SCAN`、12 条 `HIVE_PRUNE`、8 条 `HIVE_FILEPATH` 和 10 条 `HIVE_AGG`，同时保留了标准结果。资产已经合并，测试矩阵却一直引用旧名字。
 
 真正把缺失变成绿色的是执行逻辑。测试执行器找不到文件时仍调用 `run.py`；`getcasefile()` 只打印错误并返回空列表。没有 SQL 可跑，`run.py` 最后以 0 退出。对自动化系统来说，退出码 0 就是成功；对测试覆盖来说，这实际上是一次空跑。
 

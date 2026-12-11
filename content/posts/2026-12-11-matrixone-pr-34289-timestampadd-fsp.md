@@ -9,7 +9,7 @@ description: "TIMESTAMPADD 的运行时值保留微秒，planner 却把结果标
 
 同一个 `TIMESTAMPADD(MINUTE, ...)` 派生列，`DATE_FORMAT` 能显示六位微秒，直接用字符串时间边界过滤时却像按整秒比较；把边界显式转成 `DATETIME(6)`，结果又恢复正常。
 
-我一开始怀疑运行时的 `TIMESTAMPADD` 算错了。但显示值没有丢精度，真正出错的是 planner（查询规划器）写进表达式类型的 `Scale`（小数秒位数，也就是 FSP）：运行时值仍有六位微秒，比较规则却把字符串边界按 `scale = 0` 转换。
+我一开始怀疑运行时的 `TIMESTAMPADD` 算错了。但显示值没有丢精度，真正出错的是 planner 写进表达式类型的 `Scale`，也就是小数秒位数：运行时值仍有六位微秒，比较规则却把字符串边界按 `scale = 0` 转换。
 
 [PR #34289](https://github.com/matrixorigin/matrixone/pull/34289) 修的是这条类型元数据链路，没有改时间加减算法。
 
@@ -33,9 +33,9 @@ AND utc < '2024-03-01 00:00:00.250009'
 
 ## Scale 0 怎样进入比较计划
 
-`TIMESTAMPADD` 的 DATETIME/TIMESTAMP overload（同一函数名下的一组类型实现）原来不管输入精度是多少，都返回 `Scale = 0`。`base_binder`（把 SQL 表达式绑定成计划表达式的模块）也只对第三个参数为 `DATE` 的情况补充类型推导。
+`TIMESTAMPADD` 的 DATETIME/TIMESTAMP overload 原来不管输入精度是多少，都返回 `Scale = 0`。`base_binder` 负责把 SQL 表达式绑定成计划表达式，它原来只对第三个参数为 `DATE` 的情况补充类型推导。
 
-字符串与时间值比较时，`comparisonTypeCastRule` 按 coercion contract（类型转换约定：决定比较两侧如何补 `CAST`）处理，并参考时间操作数的 scale。表达式明明产出六位微秒，计划类型却写着零，字符串边界便沿用了这个错误的精度。
+字符串与时间值比较时，MatrixOne 的 `comparisonTypeCastRule` 会决定比较两侧如何补 `CAST`，并参考时间操作数的 scale。表达式明明产出六位微秒，计划类型却写着零，字符串边界便沿用了这个错误的精度。
 
 下面省略无关节点，只保留计划中的类型传播：
 
@@ -65,12 +65,12 @@ binder 再按单位处理特殊情况：
 - `MICROSECOND`，以及绑定阶段无法确定的动态、未知或 `NULL` 单位，保守使用 scale 6；
 - `DATE` 加日历单位仍返回 `DATE`，`DATE` 加整数时间单位仍返回 `DATETIME(0)`。
 
-真正低精度的 `DATETIME(0)` 与六位字符串边界之间的跨精度比较，仍遵循已有的全局 coercion contract。这次没有顺带改变那套规则。
+真正低精度的 `DATETIME(0)` 与六位字符串边界之间的跨精度比较，仍遵循已有的全局类型转换规则。这次没有顺带改变那套规则。
 
 ## 验证同时看结果和旧表达式兼容性
 
-- 基线 `80c6e35897` 上，七行 plain flags 为 `1,1,1,1,1,0,0`，typed flags 为 `0,0,0,1,1,1,0`；修复后两种形式都为 `0,0,0,1,1,1,0`，过滤得到 `9007199254740995`、`9007199254740996`、`9007199254740997`。新建视图和基于视图的 CTAS 也保留了 `DATETIME(6)` / `TIMESTAMP(6)` 元数据。
-- 把基线序列化过的 `TIMESTAMPADD` generated-column expression（生成列表达式）放到候选版本上解码并执行，旧表达式仍能正常运行。这项重放直接覆盖了返回类型元数据变更的兼容性边界。
+- 基线 `80c6e35897` 上，七行 plain flags 为 `1,1,1,1,1,0,0`，typed flags 为 `0,0,0,1,1,1,0`；修复后两种形式都为 `0,0,0,1,1,1,0`，过滤后准确命中窗口内的 **3 行**。新建视图和基于视图的 CTAS 也保留了 `DATETIME(6)` / `TIMESTAMP(6)` 元数据。
+- 把基线序列化过的 `TIMESTAMPADD` 生成列表达式放到候选版本上解码并执行，旧表达式仍能正常运行。这项重放直接覆盖了返回类型元数据变更的兼容性边界。
 
 本 PR 合入 `4.2-dev`；`main` 已通过 [PR #27522](https://github.com/matrixorigin/matrixone/pull/27522) 处理同一 scale 约定。
 

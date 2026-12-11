@@ -23,7 +23,7 @@ WHERE EXISTS (
 
 数据只有几行：`outer_t(k)` 是 `1, 2, 3, 4, NULL`，`inner_t(k, g)` 是 `(1,1), (2,1), (3,1)`。按 SQL 语义，外层 `3` 和 `4` 都应该命中。
 
-我一开始先怀疑 `HAVING` 或 EXISTS 执行器。继续往下看才发现，结果在进入 `HAVING` 之前就已经被 planner（查询规划器）改坏了：原来的一个聚合组被拆成了多个小组。
+我一开始先怀疑 `HAVING` 或 EXISTS 执行器。继续往下看才发现，结果在进入 `HAVING` 之前就已经被 planner改坏了：原来的一个聚合组被拆成了多个小组。
 
 [PR #34294](https://github.com/matrixorigin/matrixone/pull/34294) 修的是关联谓词上拉，而不是给错误结果补一个特殊判断。
 
@@ -48,15 +48,15 @@ WHERE EXISTS (
 
 ## 新计划按外层参数保存聚合范围
 
-新的实现不再直接上拉这组关联条件，而是在 destructive pull-up（会破坏原分组的谓词上拉）之前，拦截跨越聚合的 `EXISTS / NOT EXISTS`。
+新的实现不再直接上拉这组关联条件，而是在执行会破坏原分组的谓词上拉之前，拦截跨越聚合的 `EXISTS / NOT EXISTS`。
 
-它先建立 outer tuple domain（外层元组域：外层参数值的去重集合，保留 NULL），并用 `domainKey` 标识每个外层参数元组。domain 与真实 inner rows 仍按原始关联谓词连接；float、`NaN`、JSON 和 SQL equality 都保持原有语义。聚合键变为：
+它先为外层参数值建立一个去重集合，保留 NULL。这个集合称为 outer tuple domain，并用 `domainKey` 标识每个外层参数元组。domain 与真实 inner rows 仍按原始关联谓词连接；float、`NaN`、JSON 和 SQL equality 都保持原有语义。聚合键变为：
 
 ```text
 original GroupBy + domainKey
 ```
 
-这样，`g = 1` 是在某个具体 outer tuple 下聚合，而不是被所有匹配的 `k` 值拆散。最后通过 MARK join（标记连接：把是否存在匹配作为标记接回外层，而不是复制数据行）重新接回 EXISTS witness（存在性证据）。
+这样，`g = 1` 是在某个具体 outer tuple 下聚合，而不是被所有匹配的 `k` 值拆散。最后通过 MARK join 把“是否存在匹配”作为标记接回外层，而不是复制数据行，重新接回 EXISTS 的存在性证据。
 
 省略其他节点后，两种逻辑计划的核心区别是：
 
@@ -76,17 +76,17 @@ original GroupBy + domainKey
         Join: inner.k < domain.outer.k
 ```
 
-分布式执行时，各 CN（计算节点）的 partial aggregate（局部聚合：每个节点先计算自己那部分数据的中间结果）先按 `domainKey` 合并，再进入 `HAVING`，避免局部 count 被提前过滤。
+分布式执行时，各 CN 的局部聚合结果先按 `domainKey` 合并，再进入 `HAVING`，避免局部 count 被提前过滤。
 
 隐式聚合还会补齐缺失 outer tuple 的聚合行，覆盖 `COUNT`、`SUM`、`AVG`、`MIN`、`MAX`，以及位运算和统计聚合。分页使用每个外层元组内的 `ROW_NUMBER()`，避免一个外层参数的分页影响另一个参数。
 
 ## 没有一刀切重写所有相关子查询
 
-修复保留了已证明安全的精确等值路径，以及不受分组方式影响的快速路径。literal `LIMIT 0`（写死的零行限制）仍会直接短路，避免执行不可达聚合里的溢出表达式。
+修复保留了已证明安全的精确等值路径，以及不受分组方式影响的快速路径。写死的 `LIMIT 0` 仍会直接短路，避免执行不可达聚合里的溢出表达式。
 
-对于 `CASE` 等条件分支，已证明的 demand predicate（需求谓词：标明哪些行确实需要执行子查询的条件）会传入按组处理的 EXISTS domain，避免在不需要的行上提前求值。无法证明安全的 volatile range `HAVING`（含易变表达式的范围条件）或表达式 guard（保护表达式），则返回明确的 `20102 NYI`（尚未实现），而不是退回可能算错结果的改写。
+对于 `CASE` 等条件分支，已证明的 demand predicate 会传入按组处理的 EXISTS domain。它标明哪些行确实需要执行子查询，避免在不需要的行上提前求值。无法证明安全的 volatile range `HAVING`（含易变表达式的范围条件）或表达式 guard（保护表达式），则返回明确的 `20102 NYI`（尚未实现），而不是退回可能算错结果的改写。
 
-范围边界也仍然存在：grouping-safe（分组安全：已证明改写不改变原分组、隐式聚合和空输入语义）、没有额外需求谓词、却带有不在允许列表内的本地过滤条件的查询，仍保留 `4.2-dev` 的旧上拉路径。例如带显式 `ESCAPE` 的 `VARBINARY LIKE/ILIKE`，并没有全部切到新路径。
+范围边界也仍然存在：已经证明改写不影响分组、没有额外需求谓词、却带有不在允许列表内的本地过滤条件的查询，仍保留 `4.2-dev` 的旧上拉路径。例如带显式 `ESCAPE` 的 `VARBINARY LIKE/ILIKE`，并没有全部切到新路径。
 
 ## 验证看分组发生在哪里、局部结果在哪里合并
 

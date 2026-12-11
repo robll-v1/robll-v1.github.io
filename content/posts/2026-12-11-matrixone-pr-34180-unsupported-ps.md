@@ -13,13 +13,13 @@ PHP PDO 在 `ATTR_EMULATE_PREPARES=false` 时执行 `SHOW WARNINGS`，MatrixOne 
 SQLSTATE[HY000]: General error: 20101 internal error: statement: 'show warnings'
 ```
 
-我一开始以为，把 `20101` 改成 MySQL 的 `1295` 就够了。继续看 PHP 驱动才发现，错误码在这里是控制流信号：`pdo_mysql` 只把 `1295 / ER_UNSUPPORTED_PS` 识别为 PDO fallback（PDO 回退：原生 prepare 不受支持时，驱动自动改用文本 `COM_QUERY` 重试）。收到 `20101`，它直接抛异常，不再尝试文本查询。
+我一开始以为，把 `20101` 改成 MySQL 的 `1295` 就够了。继续看 PHP 驱动才发现，错误码在这里是控制流信号：`pdo_mysql` 只把 `1295 / ER_UNSUPPORTED_PS` 识别为一个回退信号：原生 prepare 不受支持时，驱动自动改用文本 `COM_QUERY` 重试。收到 `20101`，它直接抛异常，不再尝试文本查询。
 
 [PR #34180](https://github.com/matrixorigin/matrixone/pull/34180) 修的不只是一个 errno，还包括两种 prepare 入口的统一判断、上一条语句的诊断信息、活动事务，以及失败后的资源清理。
 
 ## 根因是 prepare 的能力边界散落在不同路径
 
-`SHOW WARNINGS` 和 `SHOW ERRORS` 由 frontend（客户端协议层）直接处理，不经过普通的 plan builder（执行计划构建器）。二进制 `COM_STMT_PREPARE` 走到这里时，最终落入通用的 internal error。其他不支持的语句又可能返回 `1064` 或别的错误。
+`SHOW WARNINGS` 和 `SHOW ERRORS` 由 frontend 直接处理，不经过普通的 plan builder。二进制 `COM_STMT_PREPARE` 走到这里时，最终落入通用的 internal error。其他不支持的语句又可能返回 `1064` 或别的错误。
 
 客户端因此无法区分两件事：这条语句根本不能用 prepare 执行，还是服务器内部发生了故障。
 
@@ -31,7 +31,7 @@ SQLSTATE  = HY000
 message   = This command is not supported in the prepared statement protocol yet
 ```
 
-新增的 `CheckPrepareStatement` 让 SQL `PREPARE` 和二进制 `COM_STMT_PREPARE` 共用同一套准入判断。frontend 直接处理的语句、utility statement（会话或服务维护语句）、`BEGIN`、`COMMIT`、`ROLLBACK`、`LOCK/UNLOCK TABLES` 等命令，在不支持 prepare 时都返回 `1295`。
+新增的 `CheckPrepareStatement` 让 SQL `PREPARE` 和二进制 `COM_STMT_PREPARE` 共用同一套准入判断。frontend 直接处理的语句、utility statement、`BEGIN`、`COMMIT`、`ROLLBACK`、`LOCK/UNLOCK TABLES` 等命令，在不支持 prepare 时都返回 `1295`。
 
 这个改动没有把所有“不支持”都归成一类。`LOAD some_ext` 和 `CREATE EXTENSION` 仍返回功能级的 `20105`，`LOAD DATA INFILE` 不受影响。存储程序块 `BEGIN SELECT 1; END` 通过可处理空值的 `StmtKind()` 检查返回 `1064 / 42000`，不再触发 panic。
 
@@ -59,9 +59,9 @@ SHOW WARNINGS;                    -- 应该读到上一条的 1062
   PDO → 改用 COM_QUERY 重试 → 读到 1062 → 原事务仍可 COMMIT
 ```
 
-只在最后替换错误码仍然不够。如果不支持的语句先进入正常执行，失败时可能覆盖 diagnostics（会话里保存 warning 和 error 的诊断区）；`COMMIT` 或 `ROLLBACK` 的失败路径也不应顺手破坏仍在使用的显式事务。
+只在最后替换错误码仍然不够。如果不支持的语句先进入正常执行，失败时可能覆盖会话里保存的 warning 和 error；`COMMIT` 或 `ROLLBACK` 的失败路径也不应顺手破坏仍在使用的显式事务。
 
-因此，不支持的二进制 prepare 现在在 workspace admission（工作区准入：语句进入当前事务工作区执行前的检查）之前就被拒绝。已有 warning、error 和活动事务都保持不动。
+因此，不支持的二进制 prepare 现在在进入当前事务工作区之前就被拒绝。已有 warning、error 和活动事务都保持不动。
 
 资源清理也统一由 `abortRegisteredPrepareStmt` 负责。响应写出或 commit 失败时，只撤销本次注册的 prepare handle（服务端语句句柄），并关闭对应的 `Compile`（编译资源），避免误删旧句柄，也避免授权拒绝时重复释放。`statement_info` 的 parse-error 统计仍按 `1295/20105` 归类，同时把 `sentRows` 归零；真正的语法错误仍返回 `1064`。
 

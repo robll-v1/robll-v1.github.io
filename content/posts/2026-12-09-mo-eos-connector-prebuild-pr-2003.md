@@ -7,7 +7,7 @@ tags: ["MatrixOne", "CI/CD", "Performance", "Build Security"]
 description: "把 EOS connector 的 Maven 构建移出集群只是第一步。后续评审发现，真正需要修复的还有共享依赖缓存的信任边界。"
 ---
 
-一条 EOS 回归任务跑了 **42m06s**，其中 **37m44s** 花在 Maven 构建上，真正的双工作进程 EOS 用例只有 **126.14 秒**。Maven 是 Java 项目的构建和依赖管理工具；这里的 EOS connector 是用例所需的 Java 连接器，构建结果就是供测试加载的 JAR（Java 归档文件）。
+一条 EOS 回归任务跑了 **42m06s**，其中 **37m44s** 花在 Maven 构建上，真正的双工作进程 EOS 用例只有 **126.14 秒**。这里的 EOS connector 是用例所需的 Java 连接器，构建产物是供测试加载的 JAR。
 
 测试集群已经启动，却还要等 Java 安装、依赖下载和连接器编译，说明构建位置放错了。另一次夜间回归更是在 `actions/setup-java` 安装 Java 时遇到网络错误，测试还没开始就结束。
 
@@ -15,7 +15,7 @@ description: "把 EOS connector 的 Maven 构建移出集群只是第一步。�
 
 ## 把编译时间移出集群占用
 
-我新增独立的 `build-eos-connector` 作为上游构建任务。它从 `build-image` 获取本次唯一的 MatrixOne 提交，在该提交上运行仓库自带的 Maven wrapper，再上传一个 JAR。Maven wrapper 是随源码保存的启动脚本，用来取得项目指定的 Maven 版本，避免依赖执行机上预装的版本。
+我新增独立的 `build-eos-connector` 作为上游构建任务。它从 `build-image` 获取本次唯一的 MatrixOne 提交，在该提交上运行仓库自带的 Maven wrapper，再上传一个 JAR。构建使用仓库自带的 Maven wrapper，避免依赖执行机预装的版本。
 
 下游的 `eos-sink-regression` 不再安装 Java，也不保留现场 Maven 构建作为回退路径。它必须拿到上游任务的成功结果，然后检查源码提交号、MOTR（这套回归仓库）提交号、JAR 文件类型和 SHA-256 内容摘要。目标目录已有 JAR 或存在软链接时，也直接失败，避免误用旧文件或把文件写到链接指向的位置。
 
@@ -40,7 +40,7 @@ description: "把 EOS connector 的 Maven 构建移出集群只是第一步。�
 
 ## 评审发现的是依赖来源问题
 
-我起初让 `setup-java` 自动管理 Maven 缓存。缓存键主要根据 POM 内容生成；POM 是 Maven 的项目配置文件，声明依赖和构建设置，缓存键则是读写缓存时使用的标识。
+我起初让 `setup-java` 自动管理 Maven 缓存。缓存键主要根据 Maven 的 POM 项目配置生成。
 
 问题在于，GitHub 缓存的可见范围看的是“运行工作流的分支”，不是“工作流里检出的 MatrixOne 仓库和分支”。这个工作流又允许维护者通过手动触发入口 `workflow_dispatch` 指定自定义源码仓库。于是可以出现：
 
@@ -50,7 +50,7 @@ description: "把 EOS connector 的 Maven 构建移出集群只是第一步。�
   → 正式 Weekly 后续读取这份依赖缓存
 ```
 
-Weekly 指正式的每周定时回归。JAR 的 SHA-256 只能证明上传、下载前后字节一致，不能证明构建这些字节时使用了哪些依赖。真正缺的是缓存来源（cache provenance）约束：这份缓存由谁、基于什么源码、在哪类运行中产生，正式构建是否可以信任它。POM 相同不等于源码身份相同，评审要求隔离是成立的。
+Weekly 指正式的每周定时回归。JAR 的 SHA-256 只能证明上传、下载前后字节一致，不能证明构建这些字节时使用了哪些依赖。真正缺的是缓存来源约束：这份缓存由谁、基于什么源码、在哪类运行中产生，正式构建是否可以信任它。POM 相同不等于源码身份相同，评审要求隔离是成立的。
 
 ## 最终按运行身份限制缓存读写
 

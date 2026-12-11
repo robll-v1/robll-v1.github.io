@@ -11,7 +11,7 @@ description: "多计算节点的 IVFFlat POST 查询在分数并列时，会随�
 
 我先检查了原始 Nightly run-7 产物，想找出第一次分叉的位置。但产物没有保留那些分叉行的 row ID 和 score，无法只靠它还原现场。接下来的定位只能回到执行路径和可控的双 CN 复现。
 
-[PR #34181](https://github.com/matrixorigin/matrixone/pull/34181) 最后确认的根因是：多个有界 Top-K 阶段都只按 distance 排序。Top-K cutoff（Top-K 截断）是指候选超过 `K` 个时，只保留排序最靠前的 `K` 个，其余立即丢弃。分数并列时，如果截断只看 distance，谁先到达，谁就可能留下。
+[PR #34181](https://github.com/matrixorigin/matrixone/pull/34181) 最后确认的根因是：多个有界 Top-K 阶段都只按 distance 排序。候选超过 `K` 个时，只保留排序最靠前的 `K` 个，其余立即丢弃。这个截断点如果只看 distance，分数并列时谁先到达，谁就可能留下。
 
 ## 最后补 ORDER BY，找不回已经丢掉的主键
 
@@ -42,9 +42,9 @@ centroid 选择
 
 ## 排序键必须同时保留原始距离和来源行主键
 
-raw score（原始分数）是向量距离计算产生、尚未经过结果投影或精度转换的值。SQL 最终展示的 score 不一定能代表它：精度转换或投影可能让不同的原始距离变成相同的可见值。因此，规划层和 table function 会在需要时额外携带 `__mo_ivf_raw_score`。
+raw score 是向量距离计算产生、尚未经过结果投影或精度转换的值。SQL 最终展示的 score 不一定能代表它：精度转换或投影可能让不同的原始距离变成相同的可见值。因此，规划层和 table function 会在需要时额外携带 `__mo_ivf_raw_score`。
 
-physical PK（物理主键）在这里指来源表行的主键，并按存储层统一的物理规则比较，而不是让各阶段自行解释值。二进制 `VARCHAR`、float，以及组合主键使用的 `__mo_cpkey_col`，都必须遵循同一套规则。否则 storage、CN worker 和 coordinator 仍可能对同一组行给出不同顺序。
+physical PK 在这里指来源表行的主键，并按存储层统一的物理规则比较，而不是让各阶段自行解释值。二进制 `VARCHAR`、float，以及组合主键使用的 `__mo_cpkey_col`，都必须遵循同一套规则。否则 storage、CN worker 和 coordinator 仍可能对同一组行给出不同顺序。
 
 最终采用的顺序是：
 
