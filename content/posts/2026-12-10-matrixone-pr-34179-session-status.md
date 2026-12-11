@@ -4,72 +4,84 @@ date: 2026-12-10
 draft: false
 categories: ["开源贡献"]
 tags: ["MatrixOne", "MySQL Protocol", "Proxy", "Correctness"]
-description: "PHP 客户端在登录完成时拿到了错误的 autocommit 和 sql_mode 状态位。直连 CN 的修复之外，还必须证明 Proxy 缓存连接会返回新的会话状态。"
+description: "PHP 客户端在登录完成时拿到了错误的自动提交和 SQL 模式状态。直连计算节点之外，还必须验证代理缓存连接会返回新的会话状态。"
 ---
 
-PHP 的 `PROTO-R06` 暴露了一个很细的协议问题：MySQL 登录已经成功，客户端拿到的 authentication OK 里却没有正确的 `SERVER_STATUS_AUTOCOMMIT`。继续改账户级 `autocommit` 或 `sql_mode` 后，Proxy 缓存连接还可能返回上一次的旧状态。
+PHP 的 `PROTO-R06` 暴露了一个协议问题：MySQL 登录已经成功，客户端收到的 authentication OK 却没有设置 `SERVER_STATUS_AUTOCOMMIT`。继续修改账户级 `autocommit` 或 `sql_mode` 后，复用缓存连接时还可能收到上一次的旧状态。
 
-当时看到这个问题，我先查了直连 CN 的登录路径，发现最后的 OK packet 把 server status 写死成了 `0`。但改完这一处并不能结束，因为实际客户端还有一条经过 Proxy `conn-cache` 的路径。
+这里的状态位是 OK 或 EOF 包里的一组标志，客户端据此判断连接是否自动提交、是否处于事务中，以及是否启用了某些 SQL 模式。它们不是仅供服务端内部使用的变量，而是登录结果的一部分。
 
-[PR #34179](https://github.com/matrixorigin/matrixone/pull/34179) 最终同时修了这两条路径，并用真实 Proxy + CN 的缓存重连验证了状态位。
+我先查直连 CN 的登录路径。CN 是 MatrixOne 的计算节点。这条路径上，最后的 OK 包把状态写死成了 `0`。但只改这里还不够：实际客户端还会经过 Proxy cache，也就是 Proxy 保存并复用已登录后端连接的缓存。
 
-## 直连路径：变量有了，运行时状态却没同步
+[PR #34179](https://github.com/matrixorigin/matrixone/pull/34179) 最终同时修复了直连和缓存复用两条路径。
 
-新建 Session 时会克隆全局和账户级系统变量。问题是，`@@session.autocommit` 看到的值和 `TxnHandler` 里用于 wire status 的状态并不一定同步。
+## 错误包和正确包差在哪里
 
-我先在初始化阶段从同一份变量快照里读出 autocommit，缺省时回退到注册的系统变量默认值，再调用 `TxnHandler.initAutocommit`。这样变量值、事务选项和状态位来自同一份输入。
+用两次账户配置就能看出问题：
 
-直连认证结束时，原来那句写死状态的调用改成了：
+```text
+第一次：账户默认 autocommit=ON
+  错误：登录 OK 的 status=0，AUTOCOMMIT 未设置
+  正确：AUTOCOMMIT=1，IN_TRANS=0
+
+第二次：账户改为 autocommit=OFF，并启用 NO_BACKSLASH_ESCAPES
+  错误：缓存命中后重放第一次的旧 OK
+  正确：返回新状态，AUTOCOMMIT=0，NO_BACKSLASH_ESCAPES=1，IN_TRANS=0
+```
+
+第二个场景说明，问题不是“少设置一个常量”这么简单。只要 Proxy 重放旧包，直连路径修得再正确，缓存客户端仍会看到旧状态。
+
+## 直连路径：让变量和协议状态来自同一份输入
+
+新建 Session 时会克隆全局和账户级系统变量，但 `@@session.autocommit` 的值与 `TxnHandler` 用来生成协议状态的事务选项并不一定同步。
+
+我在初始化阶段从同一份变量快照读取 autocommit；缺省时回退到注册的系统变量默认值，再调用 `TxnHandler.initAutocommit`。认证结束时，原来写死状态的调用改为：
 
 ```text
 WriteOK(..., txnHandler.GetServerStatus(), ...)
 ```
 
-这里还不能只设置 `AUTOCOMMIT` 和 `NO_BACKSLASH_ESCAPES`。`IN_TRANS` 在登录刚结束时必须保持清除，否则客户端会以为自己在事务里。
+这样，变量值、事务选项和返回给客户端的状态位来自同一份输入。同时不能只补上 `AUTOCOMMIT` 和 `NO_BACKSLASH_ESCAPES`：登录刚结束时必须清除 `IN_TRANS`，否则客户端会误以为自己已经在事务中。
 
-## Proxy 缓存路径：不能重放第一次登录的 OK
+## 缓存路径：刷新会话后重新生成 OK
 
-接着看 Proxy，我发现它在缓存命中时会保存并重放后端第一次登录的 OK payload。账户默认配置后来发生变化时，这个包自然就是旧的。
+Proxy 原来会保存后端第一次登录的 OK 内容，缓存命中时直接重放。账户默认配置后来发生变化，这个包自然就旧了。
 
-最后的做法不是手工拼一个新包，而是在缓存后端完成 `RefreshSessionAuth` 后，执行内部的 `SET CONNECTION ID`，取回当前会话产生的 seq-1 OK，再按客户端当前握手或 auth-switch 的序列号重新封装。
-
-这个内部语句还必须满足几个条件：
-
-- 只允许一个 OK 或 ERR 响应，错误序列、异常包和缓冲区残留都要拒绝；
-- `autocommit=0` 时不能为了执行内部语句而开启客户端事务；
-- 如果 CN 已经恢复了请求的 database，就不能再无条件补一次旧式 `USE <db>`；
-- `INFORMATION_SCHEMA` 和 `MySQL` 这类系统库名在不同登录与重认证路径上统一大小写归一化。
-
-任何一项不满足，缓存后端都会被关闭，而不是交给下一个客户端继续使用。
-
-## 评审没有接受“单测和直连都过了”
-
-第一轮的 package tests 和直连 PHP 验证都通过后，评审仍要求补一张真实缓存路径的收据。理由很直接：stub backend 的响应不能证明公网协议边界上的真实 Proxy 行为。
-
-我随后用真实 Proxy + CN 做了三组登录。第一次保持默认配置，第二次把 `autocommit` 关掉并启用 `NO_BACKSLASH_ESCAPES`，第三次恢复默认值。三次都命中了同一个缓存后端。
-
-监控里的 Proxy cache hit 从 0 增加到 3，而成功的 CN handshake 一直只有 1 次。这排除了“其实只是新建了连接”的可能。
-
-登录 OK 和发送任何用户 SQL 前的 `COM_PING` 状态依次是：
+修复后的流程是：
 
 ```text
-0x0812 → 0x0a10 → 0x0812
+修改前
+  命中缓存 → 重放首次登录的旧 OK → 客户端看到旧状态
+
+修改后
+  命中缓存 → RefreshSessionAuth → 内部 SET CONNECTION ID
+           → 取得当前会话的 seq-1 OK → 按本次握手序列号重新封装
 ```
 
-第二次登录与直接连接 CN 的新建连接一致。`IN_TRANS` 在登录和空闲 PING 时都未设置，直到后续 `SELECT` 结束包才出现。这个额外检查很重要，否则可能修好了 autocommit 位，却漏掉内部语句开启事务的问题。
+这里没有手工拼一个新包，而是取当前会话真实产生的 OK，再适配客户端当前的握手或 auth-switch 序列号。内部语句还必须满足几个约束：
 
-## 验证范围不能放大
+- 只允许一个 OK 或 ERR 响应；错误序列、异常包和缓冲区残留都要拒绝。
+- `autocommit=0` 时，不能为了执行内部语句而开启客户端事务。
+- 如果 CN 已恢复客户端请求的数据库，就不能再无条件补一次旧式 `USE <db>`。
+- `INFORMATION_SCHEMA` 和 `MySQL` 等系统库名，在不同登录与重认证路径上统一做大小写归一化。
 
-PR 记录了 Proxy 和 frontend 的 race tests、Go vet、真实协议探测，以及 PHP 8.4.28/mysqlnd 的 Wave-1 **13/13 PASS**。后续审计把 merge commit `15fb9ff` 上的结果标为 **`main` 的 ACCEPT (PASS)**。
+任何一项不满足，缓存后端连接都会被关闭，不会留给下一个客户端继续使用。
 
-这不代表 `4.2-dev` 也已经修好。审计时的 `4.2-dev@80c6e35` 仍能观察到缺陷路径，而且没有找到等价 backport。除非明确把 issue 限定为 `main`，后续仍需要手动 backport 并在开发分支重新验证。
+## 两条直接证据
 
-这也不代表 MatrixOne 已全面兼容 PHP。同一 merge commit 上较完整的 PHP 套件快照是 **90 PASS / 20 FAIL / 3 SKIP**，其余失败属于其他兼容性问题。PR #34179 只负责登录状态位和缓存会话恢复这条链路。
+第一轮的包级测试和直连 PHP 验证通过后，评审仍要求验证真实缓存路径：模拟后端的响应不能证明真实 Proxy 在协议边界上的行为。我随后用真实 Proxy + CN 做了三次登录，这是第一项证据：
 
-## 这次留下的检查项
+1. 第一次保持默认配置；第二次关闭 `autocommit` 并启用 `NO_BACKSLASH_ESCAPES`；第三次恢复默认。
+2. 三次都命中同一个缓存后端。Proxy cache hit 从 0 增至 3，而成功的 CN handshake 始终只有 1 次，排除了“实际新建了连接”的可能。
+3. 登录 OK 和发送任何用户 SQL 前的 `COM_PING`，状态依次为 `0x0812 → 0x0a10 → 0x0812`。第二次与直连 CN 的新建连接一致。
+4. 登录和空闲 PING 时都没有 `IN_TRANS`；直到后续 `SELECT` 的结束包才出现。这排除了内部修复语句意外打开事务的情况。真实路径记录见 [PR 评论](https://github.com/matrixorigin/matrixone/pull/34179#issuecomment-7580168211)。
 
-- 修改登录状态时，同时覆盖直连、Proxy 新连接和 Proxy 缓存命中，不要只测最方便的一条路径。
-- 对比缓存命中前后的 wire flags，并用 handshake 次数和 socket 复用证明它真的是缓存连接。
-- 在任何用户 SQL 前发一次 `COM_PING`，确认内部修复没有意外打开事务；主分支通过后，还要单独检查目标发布分支是否需要 backport。
+第二项证据是 PHP 8.4.28/mysqlnd 的 Wave-1 定向验证，13/13 通过。但同一版本较完整的 PHP 套件仍有 90 PASS / 20 FAIL / 3 SKIP，其余失败属于其他兼容性问题，不能据此宣称 MatrixOne 已全面兼容 PHP。
 
-最终实现见 [`3ab6c6d`](https://github.com/matrixorigin/matrixone/commit/3ab6c6ddb4e876c407da245e882d1214aa27b81d)，真实 Proxy + CN 验证记录见 [PR 评论](https://github.com/matrixorigin/matrixone/pull/34179#issuecomment-7580168211)。
+验证结论也不能从 `main` 自动扩展到 `4.2-dev`。审计时的 `4.2-dev@80c6e35` 仍能观察到缺陷路径，且没有找到等价 backport；除非把问题明确限定为 `main`，开发分支仍需要手动 backport 和重新验证。
+
+## 工程检查
+
+- 修改登录状态时，分别检查直连、Proxy 新连接和 Proxy 缓存命中，不能用一条路径代替另外两条。
+- 对比缓存命中前后的协议状态位，并用 handshake 次数和 socket 复用证明命中的确实是缓存连接。
+- 在任何用户 SQL 前发送 `COM_PING`，确认内部语句没有意外打开事务；同时单独核对目标发布分支是否包含修复。

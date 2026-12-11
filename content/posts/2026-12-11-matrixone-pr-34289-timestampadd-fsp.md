@@ -7,13 +7,13 @@ tags: ["MatrixOne", "Query Planner", "Datetime", "Correctness"]
 description: "TIMESTAMPADD 的运行时值保留微秒，planner 却把结果标成 scale 0，导致字符串时间边界按整秒转换。PR #34289 恢复精度继承，并保留 DATE 与未知单位的类型契约。"
 ---
 
-同一个 `TIMESTAMPADD(MINUTE, ...)` 派生列，`DATE_FORMAT` 明明显示了六位微秒，使用字符串时间边界的谓词却像按整秒比较；把同样的边界显式 cast 成 `DATETIME(6)`，结果又正常了。
+同一个 `TIMESTAMPADD(MINUTE, ...)` 派生列，`DATE_FORMAT` 能显示六位微秒，直接用字符串时间边界过滤时却像按整秒比较；把边界显式转成 `DATETIME(6)`，结果又恢复正常。
 
-我一开始以为问题出在运行时的 `TIMESTAMPADD` 计算。但显示值没有丢精度，真正出错的是 planner 给表达式标注的 `Scale`：运行时值仍是 `DATETIME(6)`，比较规则却把字符串边界按 `scale = 0` 转换。
+我一开始怀疑运行时的 `TIMESTAMPADD` 算错了。但显示值没有丢精度，真正出错的是 planner（查询规划器）写进表达式类型的 `Scale`（小数秒位数，也就是 FSP）：运行时值仍有六位微秒，比较规则却把字符串边界按 `scale = 0` 转换。
 
-[PR #34289](https://github.com/matrixorigin/matrixone/pull/34289) 修的是这个时间类型元数据链路，而不是修改时间加减算法。
+[PR #34289](https://github.com/matrixorigin/matrixone/pull/34289) 修的是这条类型元数据链路，没有改时间加减算法。
 
-## 一个窗口里同时出现多选和漏选
+## 一行数据就能看到漏选
 
 原始复现把七条带微秒的时间统一到 UTC，再比较同一个半开窗口：
 
@@ -22,63 +22,62 @@ utc >= '2024-02-29 23:59:58.250001'
 AND utc < '2024-03-01 00:00:00.250009'
 ```
 
-字符串边界的 plain predicate 与显式 `DATETIME(6)` 边界的 typed predicate 出现明显分歧：
+把直接写字符串边界的谓词称为 plain，把边界显式写成 `DATETIME(6)` 的谓词称为 typed。看窗口内这一行：
 
-- 窗口开始前的三行，plain 判成 1，typed 判成 0；
-- 窗口结束前的 `00:00:00.000008`，plain 判成 0，typed 判成 1；
-- 到达窗口上界后，两种谓词都判成 0。
-
-这不是单纯“多算了几行”。下界附近会多选，上界附近又会漏选，因为字符串边界被按整秒处理后，微秒参与比较的语义已经变了。
-
-## Scale 0 是从哪里传进比较规则的
-
-`TIMESTAMPADD` 的 DATETIME/TIMESTAMP overload 原来不管输入精度是多少，都返回 `Scale = 0`。`base_binder` 也只对第三个参数为 `DATE` 的情况补充类型推导。
-
-到了字符串和时间值比较时，`comparisonTypeCastRule` 会参考时间操作数的 scale 来转换字符串边界。于是，一个真实拥有六位微秒的表达式，因为 plan type 写着 `scale = 0`，让边界也被当成整秒处理。
-
-这解释了一个看似矛盾的现象：计算结果和 `DATE_FORMAT` 都正常，只有比较结果错误。问题发生在表达式类型向其他规则传播的过程中。
-
-## 修复先恢复 overload 的精度继承
-
-DATETIME overload 1、5 和 TIMESTAMP overload 2、6 现在直接继承第三个参数的 scale：
-
-```go
-scale := parameters[2].Scale
-return types.New(types.T_datetime, scale, scale)
+```text
+派生值 utc                     正确判断   修复前 plain   修复前 typed   修复后两者
+2024-03-01 00:00:00.000008     窗口内     0，漏选         1             1
 ```
 
-`TIMESTAMP` 分支使用同样的继承方式。原有 overload ID、参数列表、返回 OID、VARCHAR 输入 overload 和 runtime display marker 都保持不变，避免修类型时破坏函数解析兼容性。
+下界之前的三行则出现相反方向的问题：plain 都判成 `1`，typed 都判成 `0`，也就是多选。到达窗口上界后，两种谓词都判成 `0`。因此，这不是统一多算或少算几秒，而是微秒边界采用了错误的转换精度。
+
+## Scale 0 怎样进入比较计划
+
+`TIMESTAMPADD` 的 DATETIME/TIMESTAMP overload（同一函数名下的一组类型实现）原来不管输入精度是多少，都返回 `Scale = 0`。`base_binder`（把 SQL 表达式绑定成计划表达式的模块）也只对第三个参数为 `DATE` 的情况补充类型推导。
+
+字符串与时间值比较时，`comparisonTypeCastRule` 按 coercion contract（类型转换约定：决定比较两侧如何补 `CAST`）处理，并参考时间操作数的 scale。表达式明明产出六位微秒，计划类型却写着零，字符串边界便沿用了这个错误的精度。
+
+下面省略无关节点，只保留计划中的类型传播：
+
+```text
+修复前：
+  Filter: utc >= 下界 AND utc < 上界
+    utc: TIMESTAMPADD(...)
+      计划类型: DATETIME(0)       ← 实际值却有 6 位微秒
+    字符串边界: 按 scale 0 转换
+
+修复后：
+  Filter: utc >= 下界 AND utc < 上界
+    utc: TIMESTAMPADD(...)
+      计划类型: DATETIME(6)       ← 继承输入精度
+    字符串边界: 按 scale 6 转换
+```
+
+这也解释了为什么 `DATE_FORMAT` 和比较结果会互相矛盾：前者看运行时值，后者还受计划类型影响。
+
+## 修复是继承精度，同时保留特殊单位约定
+
+DATETIME 的第 1、5 个 overload 和 TIMESTAMP 的第 2、6 个 overload，现在直接继承第三个参数的 scale。原有 overload ID、参数列表、返回类型 OID、VARCHAR 输入实现，以及运行时用于显示的标记都保持不变，避免修类型时破坏函数解析兼容性。
 
 binder 再按单位处理特殊情况：
 
-- `MINUTE`、`HOUR`、`SECOND` 等整秒或日历单位保留 overload 传来的输入精度；
-- `MICROSECOND`，以及 bind 阶段无法确定的 dynamic、unknown 或 NULL unit，保守使用 scale 6；
-- `DATE + calendar unit` 仍返回 `DATE`，`DATE + integral time unit` 保持 `DATETIME(0)`。
+- `MINUTE`、`HOUR`、`SECOND` 等整秒或日历单位保留输入精度；
+- `MICROSECOND`，以及绑定阶段无法确定的动态、未知或 `NULL` 单位，保守使用 scale 6；
+- `DATE` 加日历单位仍返回 `DATE`，`DATE` 加整数时间单位仍返回 `DATETIME(0)`。
 
-真正低精度的 `DATETIME(0)` 与六位字符串边界之间的跨 FSP 比较，仍遵循已有的全局 coercion contract，这次没有顺手改掉。
+真正低精度的 `DATETIME(0)` 与六位字符串边界之间的跨精度比较，仍遵循已有的全局 coercion contract。这次没有顺带改变那套规则。
 
-## 验证同时覆盖结果、元数据和旧表达式
+## 验证同时看结果和旧表达式兼容性
 
-基线 `80c6e35897` 上，七行 plain flags 为 `1,1,1,1,1,0,0`，typed flags 为 `0,0,0,1,1,1,0`。修复后两种形式都返回 `0,0,0,1,1,1,0`，过滤后准确得到：
+- 基线 `80c6e35897` 上，七行 plain flags 为 `1,1,1,1,1,0,0`，typed flags 为 `0,0,0,1,1,1,0`；修复后两种形式都为 `0,0,0,1,1,1,0`，过滤得到 `9007199254740995`、`9007199254740996`、`9007199254740997`。新建视图和基于视图的 CTAS 也保留了 `DATETIME(6)` / `TIMESTAMP(6)` 元数据。
+- 把基线序列化过的 `TIMESTAMPADD` generated-column expression（生成列表达式）放到候选版本上解码并执行，旧表达式仍能正常运行。这项重放直接覆盖了返回类型元数据变更的兼容性边界。
 
-```text
-9007199254740995
-9007199254740996
-9007199254740997
-```
+本 PR 合入 `4.2-dev`；`main` 已通过 [PR #27522](https://github.com/matrixorigin/matrixone/pull/27522) 处理同一 scale 约定。
 
-PR 还验证了 fresh view 和 view-backed CTAS 的 `DATETIME(6)` / `TIMESTAMP(6)` 元数据，避免只在当前 SELECT 里算对，落到视图定义后又丢 scale。
-
-BVT 方面，新的用例在 fresh two-CN 环境连续两轮 **73/73** 通过，全部 8 个 `TIMESTAMPADD` 分布式 case 合计 **693/693** 通过。另有一次兼容性检查：把 baseline 序列化过的 `TIMESTAMPADD` generated-column expression 放到候选版本上解码执行，确认旧表达式仍能正常运行。
-
-相关 unit、race、go vet、增量 golangci-lint、gofmt 和 diff check 也记录为通过。
-
-本 PR 合入 `4.2-dev`，merge commit 为 [`d461942`](https://github.com/matrixorigin/matrixone/commit/d461942c9579df4ca11a721ea54e2d5f96144fb6)。`main` 已通过 #27522 处理同一 scale contract。
+原始复现见 [issue #34141](https://github.com/matrixorigin/matrixone/issues/34141)。
 
 ## 这次留下的检查项
 
-- 时间值显示精度正确，不代表 plan type 正确；比较、cast、视图和 CTAS 都要检查结果 scale。
-- 窗口测试要同时覆盖下界前、下界等于、上界前和上界等于，避免只发现多选或漏选中的一种。
-- 修改 overload 返回类型时保留 overload ID 和参数列表，并用旧的序列化表达式做重放验证。
-
-原始复现见 [issue #34141](https://github.com/matrixorigin/matrixone/issues/34141)。
+- 时间值显示精度正确时，仍要分别检查计划类型、比较、显式转换、视图和 CTAS 的小数秒位数。
+- 窗口用例要覆盖下界前、下界等于、上界前和上界等于，才能同时发现多选与漏选。
+- 修改 overload 返回类型时保留 overload ID 和参数列表，并用旧的序列化表达式重放，不能只验证新写入的表达式。

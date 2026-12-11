@@ -7,56 +7,81 @@ tags: ["MatrixOne", "CI/CD", "Performance", "Build Security"]
 description: "把 EOS connector 的 Maven 构建移出集群只是第一步。后续评审发现，真正需要修复的还有共享依赖缓存的信任边界。"
 ---
 
-一条 EOS 回归 job 跑了 **42m06s**，其中 **37m44s** 花在 Maven 构建上。真正的两 worker EOS 用例只有 **126.14 秒**。
+一条 EOS 回归任务跑了 **42m06s**，其中 **37m44s** 花在 Maven 构建上，真正的双工作进程 EOS 用例只有 **126.14 秒**。Maven 是 Java 项目的构建和依赖管理工具；这里的 EOS connector 是用例所需的 Java 连接器，构建结果就是供测试加载的 JAR（Java 归档文件）。
 
-看到这个拆分，我的第一反应是构建位置放错了。测试集群已经启动，却还要等 Java 安装、依赖下载和 connector 编译。另一次 nightly 更是在 `actions/setup-java` 遇到网络错误，回归还没开始就结束了。
+测试集群已经启动，却还要等 Java 安装、依赖下载和连接器编译，说明构建位置放错了。另一次夜间回归更是在 `actions/setup-java` 安装 Java 时遇到网络错误，测试还没开始就结束。
 
-[PR #2003](https://github.com/matrixorigin/mo-nightly-regression/pull/2003) 最初只是把构建移到集群外。真正让我在合并前重新修改设计的，是评审指出的 Maven 缓存污染路径。
+[PR #2003](https://github.com/matrixorigin/mo-nightly-regression/pull/2003) 最初只是把构建移到集群外。评审随后指出，JAR 本身的校验还不够，共享 Maven 依赖缓存存在污染路径，这促使我在合并前重新修改设计。
 
-## 先把构建移出 EOS 回归 job
+## 把编译时间移出集群占用
 
-我新增了独立的 `build-eos-connector` producer。它从 `build-image` 获取唯一的 MatrixOne commit，在该 commit 上运行仓库自带的 Maven wrapper，并上传一个 JAR。
+我新增独立的 `build-eos-connector` 作为上游构建任务。它从 `build-image` 获取本次唯一的 MatrixOne 提交，在该提交上运行仓库自带的 Maven wrapper，再上传一个 JAR。Maven wrapper 是随源码保存的启动脚本，用来取得项目指定的 Maven 版本，避免依赖执行机上预装的版本。
 
-消费者 `eos-sink-regression` 不再安装 Java，也不保留 Maven 构建作为 fallback。它必须拿到 producer 的成功结果，然后检查 source SHA、MOTR SHA、JAR 文件类型和 SHA-256。目标目录里已有 JAR 或存在软链时，也直接失败。
+下游的 `eos-sink-regression` 不再安装 Java，也不保留现场 Maven 构建作为回退路径。它必须拿到上游任务的成功结果，然后检查源码提交号、MOTR（这套回归仓库）提交号、JAR 文件类型和 SHA-256 内容摘要。目标目录已有 JAR 或存在软链接时，也直接失败，避免误用旧文件或把文件写到链接指向的位置。
 
-这样做有两个好处：集群占用期间不再编译；如果 producer 失败，也不会悄悄换一个现场构建的版本继续跑。EOS job 的超时时间因此从 50 分钟降到了 30 分钟。
-
-早期的冷、热缓存运行看起来已经证明了收益。冷缓存时 producer 用 36m13s，EOS 回归降到 4m36s；热缓存时 producer 只要 2m21s，回归为 4m13s。三组运行都完成了 1,000 次 delivery 和 250 个 effect。
-
-但这些运行验证的是“预构建 artifact 能否被正确使用”，还不能证明缓存策略本身是安全的。
-
-## Review 指出的不是 JAR，而是 JAR 的依赖来源
-
-我起初给 `setup-java` 开了 Maven cache。缓存 key 主要来自 POM 内容，而 GitHub cache 的可见范围看的是运行 workflow 的分支，不是 workflow 里 checkout 的 MatrixOne 仓库。
-
-这个 workflow 又允许维护者通过 `workflow_dispatch` 指定自定义 `Repo`。于是会出现一条不理想的路径：
+流程的变化是：
 
 ```text
-自定义源码 debug run
-  → 写入相同 POM 对应的 Maven cache
-  → 正式 Weekly 后续恢复这份依赖缓存
+改动前：集群已创建 → 安装 Java → Maven 构建 37m44s → EOS 用例 126.14s
+改动后：集群外构建并上传 JAR → EOS 任务下载、校验 → 执行同一用例
 ```
 
-JAR 的 SHA-256 只能证明下载前后字节一致，不能证明构建这些字节时使用了什么依赖。评审要求我把正式 Weekly 的共享缓存和自定义源码调试彻底分开，这个意见成立。
+上游构建失败，回归任务就失败，不会悄悄换用现场构建的另一个版本。EOS 任务的超时上限也因此从 50 分钟降到 30 分钟。
 
-## 最后把缓存写入权限收窄到正式定时任务
+早期冷、热缓存运行给出了下面的对比。冷缓存指没有可复用的已下载依赖，热缓存指可以复用之前保存的依赖：
 
-我移除了 `setup-java` 隐式管理的 Maven cache，改成显式的 restore 和 save。
+| 运行 | 构建耗时 | EOS 回归任务耗时 |
+| --- | ---: | ---: |
+| 基线：集群内构建 | 37m44s | 42m06s |
+| 集群外构建，冷缓存 | 36m13s | **4m36s** |
+| 集群外构建，热缓存 | 2m21s | **4m13s** |
 
-共享 cache 的 restore 只允许 `matrixorigin/matrixone` 的 `main`。save 更严格，必须同时满足：事件是 `schedule`、源码是官方 `main`、profile 是 `weekly-shadow-1x2`，并且 restore 没有命中。任何 `workflow_dispatch` 都不能写正式共享缓存。
+三组运行都达到了用例要求的两个完成计数：1,000 次 `delivery` 和 250 个 `effect`；它们是该 EOS 用例在日志中记录的完成指标。这些结果证明预构建的 JAR 能被正确使用，却不能证明共享缓存策略本身安全。
 
-自定义仓库或非 `main` 分支不再读写共享 cache，而是在 `RUNNER_TEMP` 下使用 run/attempt 独立的 Maven 本地仓库。这样 debug 构建仍有自己的依赖目录，但不会把依赖发布到正式 Weekly 的缓存里。
+## 评审发现的是依赖来源问题
 
-修复后，我又看了一次正式源码的 dispatch 运行 `48039066566`：restore 执行了，save 按预期跳过，EOS 回归用 **4m33s** 通过，资源健康检查和清理也通过。最终 revision 的 Linux contracts 与 Test Control Inventory 同样通过。
+我起初让 `setup-java` 自动管理 Maven 缓存。缓存键主要根据 POM 内容生成；POM 是 Maven 的项目配置文件，声明依赖和构建设置，缓存键则是读写缓存时使用的标识。
 
-不过，最终版本的一次冷构建仍用了 **57m12s**，距离 60 分钟超时只剩不到三分钟。首次正式 schedule 的 cache save，以及后续 schedule 的 restore，当时都还没有实测。因此我没有把早期热缓存的 2m21s 当成最终版本在正式 Weekly 上的稳定收益。
+问题在于，GitHub 缓存的可见范围看的是“运行工作流的分支”，不是“工作流里检出的 MatrixOne 仓库和分支”。这个工作流又允许维护者通过手动触发入口 `workflow_dispatch` 指定自定义源码仓库。于是可以出现：
 
-W13 里的每周约 1.5 集群小时仍然是规划估值，不是最终缓存策略上线后的实测周报。
+```text
+自定义源码的调试运行
+  → 写入相同 POM 对应的共享 Maven 缓存
+  → 正式 Weekly 后续读取这份依赖缓存
+```
 
-## 这次我会保留的三个检查项
+Weekly 指正式的每周定时回归。JAR 的 SHA-256 只能证明上传、下载前后字节一致，不能证明构建这些字节时使用了哪些依赖。真正缺的是缓存来源（cache provenance）约束：这份缓存由谁、基于什么源码、在哪类运行中产生，正式构建是否可以信任它。POM 相同不等于源码身份相同，评审要求隔离是成立的。
 
-- 把长构建移出集群后，还要检查 producer 失败时是否存在隐式 fallback，避免测试悄悄换用另一个构建版本。
-- 同时验证产物 digest 和构建输入的信任边界；POM hash 不能代替源码仓库与分支身份。
-- 冷、热缓存结果要对应到最终代码和真实触发方式。dispatch 的 save 必须跳过，正式 schedule 的首次 save 和后续 restore 需要单独验收。
+## 最终按运行身份限制缓存读写
 
-最终实现见 [`1931659`](https://github.com/matrixorigin/mo-nightly-regression/commit/193165909423646ef16cee2447bcb7d53f7ecfa1)，缓存隔离修复见 [`79b7373`](https://github.com/matrixorigin/mo-nightly-regression/commit/79b7373a44b56fe8e340b27a6ca5832c7aa0691f)。
+我移除了 `setup-java` 隐式管理的缓存，改成显式的读取（restore）和写入（save）。
+
+共享缓存的读取只允许官方 `matrixorigin/matrixone` 的 `main`。写入更严格，必须同时满足四个条件：
+
+1. 触发事件是 `schedule`，即定时运行；
+2. 源码是官方 `main`；
+3. 运行配置是 `weekly-shadow-1x2`；
+4. 本次读取缓存没有命中。
+
+任何 `workflow_dispatch` 手动运行都不能写正式共享缓存，即使它使用官方源码。
+
+自定义仓库或非 `main` 分支不再读写共享缓存，而是在 `RUNNER_TEMP` 下使用按“运行编号／尝试次数”隔离的 Maven 本地依赖目录。`RUNNER_TEMP` 是任务执行机提供的临时目录。调试构建仍有自己的依赖目录，但不会把依赖发布到正式 Weekly 的缓存中。
+
+```text
+官方 main：可以读取共享缓存
+  └─ 只有正式定时、指定配置且读取未命中：才允许写入
+自定义仓库或非 main：使用本次运行独立的临时依赖目录
+  └─ 不读、不写正式共享缓存
+```
+
+## 两次结果对应不同问题
+
+正式源码的一次手动运行 `48039066566` 中，缓存读取执行、写入按预期跳过，EOS 回归用 **4m33s** 通过，资源健康检查和清理也通过。这是缓存权限符合设计的最直接证据：手动运行能复用正式依赖，但不能反向写入。
+
+最终版本另一次冷构建用了 **57m12s**，距离 60 分钟超时不足三分钟。首次正式定时运行的缓存写入，以及后续定时运行的缓存读取，当时都还没有实测。因此，早期热缓存的 2m21s 不能当作最终版本在正式 Weekly 上的稳定收益；57m12s 反而留下了明确的超时风险。W13 中“每周约省 1.5 集群小时”仍是规划估值，不是最终缓存策略上线后的实测周报。
+
+## 这次改动落地前，我会检查这三项
+
+- 人为让上游构建失败，确认下游不会现场重建或换用旧 JAR，并核对源码、回归仓库和产物摘要。
+- 用相同 POM、不同源码身份构造缓存场景，确认手动调试运行不能写正式缓存；POM 哈希不能代替仓库和分支身份。
+- 分别验收最终版本的冷构建、首次定时写入和后续定时读取；手动运行的热缓存结果不能替代这三项。
