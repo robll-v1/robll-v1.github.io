@@ -41,6 +41,24 @@ context 中的 generation marker 让 nested internal SQL 和同代 retry 借用�
 
 Required CI 在所审版本通过；TKE fallback job 的 47,439 查询 0 error 只提供稳定性证据，因为它部署了 3 个 TP CN，不是原始 1 CN A/B。原 nightly 的 P95 预算仍需部署级复验，本次 gh 核对时 issue 仍为 OPEN。
 
+## 还未被这些数字覆盖的边界
+
+作者在 wiki_all 62-entry-block 场景另记录了以下 live reader 变化，同样是作者观测而非评审复测：
+
+| 场景 | Base readers | Head readers |
+|---|---:|---:|
+| idle 1T，隐式 DOP | 5 | 5 |
+| 隐式 5T | 5 | 4；不足 5 条重叠时可为 5 |
+| 隐式 16T | 5 | 1–2 |
+| 7 条隐式背景下显式 `max_dop=2` | 2 | 2 |
+| 负载 drain 后 | 5 | 5 |
+
+预算在 admission/compilation 根据当时活跃数计算，不是执行期间持续反馈的控制回路；并发在稍后增加或减少，不能据此假定已运行 pipeline 会动态重配。
+
+`active>ncpu` 时预算仍至少为 1，所以它是降超订机制，不是全局硬并发上限或排队系统。
+
+其他 CN 的活跃查询也不进入本地 counter，集群级公平性和原 TKE 拓扑下的收益仍未由这组单 CN 数据证明。
+
 ## 这次留下的检查项
 
 - DOP 测试同时观察 admission 时 active、实际 scan/readers、显式 max_dop、AP_MULTICN、nested SQL、retry 与 drain 后恢复，不能只看一条查询的峰值 QPS。

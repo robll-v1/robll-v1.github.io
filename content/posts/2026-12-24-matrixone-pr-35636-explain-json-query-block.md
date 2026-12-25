@@ -36,7 +36,17 @@ planner 生成的 regular index merge 只在最终去重 `Node_UNION` 上带 `Re
 
 早期修订把 covering scan 的 `nameByColRef` 改成逻辑表名，导致文本 EXPLAIN 不再剥离内部索引前缀。作者随后恢复物理列名映射，把逻辑 binding 走独立通道，避免修 JSON 却改坏文本 Filter Cond。
 
-第一轮正式 request changes 给出 `LEFT JOIN ... UNION ALL SELECT ...`：collector 用全局 `hasUserJoin` 拼接所有分支，独立扫描因此被描述成第三张 joined table。最终 `hasPhysicalSetBoundary` 在收集前遍历全部 step roots；普通 set operation、共享 SINK_SCAN 和 recursive CTE 都抑制无法忠实表达的扁平 table/nested_loop，仅保留完整 MatrixOne 图，显式 index-merge 例外仍可用。
+第一轮正式 request changes 的反例不是两个无 join 分支，而是只有一侧带 join：
+
+```sql
+EXPLAIN FORMAT=JSON
+SELECT n.n_name, r.r_name
+FROM nation n LEFT JOIN region r ON n.n_regionkey = r.r_regionkey
+UNION ALL
+SELECT m.n_name, m.n_name FROM nation m;
+```
+
+collector 用全局 `hasUserJoin` 拼接所有分支，独立的 `m` 扫描因此被描述成第三张 joined table。最终 `hasPhysicalSetBoundary` 在收集前遍历全部 step roots；普通 set operation、共享 SINK_SCAN 和 recursive CTE 都抑制无法忠实表达的扁平 table/nested_loop，仅保留完整 MatrixOne 图，显式 index-merge 例外仍可用。
 
 第二轮 request changes 针对测试本身：旧 BVT regex 在 `matrixone` 图之后寻找表名，哪怕 `query_block` 只有 `select_id` 也能通过。最终公共 SQL fixture 要求 `table_name:"t"` 与 `key:"uq_email"` 位于 `query_block.table` 且出现在 `matrixone` 之前；embedded integration 再用 `encoding/json` 解码，并加入 graph-only、wrong-key 等反例。
 

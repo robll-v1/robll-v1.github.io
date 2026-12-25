@@ -48,6 +48,14 @@ PR body 记录作者在精确初始提交上完成 goyacc 双生成，shift/redu
 
 批准评审没有执行 MatrixOne 或 PHP，所审 head 的 Required CI 通过。合并交接时，最终一次 Required/coverage 因 cancelled 失败，记录明确指出这不是功能断言失败；最终 head 与已审版本的相关 DO/EXECUTE patch 做源码等价核对，四个后续差异属于无关 SQL UDF 修改。
 
+更早的独立 QA 只覆盖 4.2-dev #34356：2026-12-14 在两个本地 CN 各跑三轮，6/6 通过，但当时明确保留 main 验收，不能用这张回执提前关闭 issue。其记录为：
+
+```text
+DO columns=0  @x=2  initial EXECUTE=8
+EXECUTE after DEALLOCATE=HY000/1243
+reused handler=7  native prepared SELECT=10
+```
+
 合并后的独立 QA 才完成 issue 关闭条件：在包含本修复的 main `d7b73f87aa` 与 4.2-dev `3df1c4343b` 上分别启动真实单 CN，用 PHP 8.4.28 PDO/mysqlnd 跑同一脚本。两边 DO 的 `columnCount()=0`、`@x=2`，正常 EXECUTE 为 8，释放后和未知 handler 都是 `HY000/1243`。
 
 QA 还验证同名 handler 重建返回 10，PDO native prepare 返回 12、emulated prepare 返回 14，并逐条断言 SQLSTATE 与 vendor errno。MOTR workflow 的 sql-main 与 sql-42 均成功；对应 MOTR #517 当时尚未合入，且本轮不是多 CN 验收。它没有覆盖所有存储过程、迁移故障组合，也没有性能测量。

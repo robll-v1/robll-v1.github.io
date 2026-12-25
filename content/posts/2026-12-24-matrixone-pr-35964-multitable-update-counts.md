@@ -23,6 +23,14 @@ UPDATE a JOIN s ON a.id=s.id SET a.b=s.b, a.c=s.c;
 
 第一次应匹配 4 行，但只有 `id=2` 的 `b` 从 2 变 20，所以 changed=1；原样再执行一次仍是 matched=4、changed=0。默认 affected_rows 应分别为 1、0，开启 `CLIENT_FOUND_ROWS` 则都为 4，OK info 始终保留 matched 与 changed 两个总数。这是最终回归的期望，不冒称本文独立运行了旧版。
 
+## matched 也不是 join 输出的行数
+
+最终回归把三种容易混淆的基数分开：
+
+- 一个目标行匹配多个 source row 时，先按目标行去重，不能把 raw join cardinality 全算成 matched 或 changed。
+- LEFT JOIN 中未匹配的 nullable target 不伪造一行更新；只读 source 与真正 writable target 也分别处理。
+- 多目标 UPDATE 的 matched/changed 是各目标计数之和，所以总 matched 可以大于逻辑 join 结果行数，但每个目标只发布一次。
+
 ## changed weight 必须放在最终行镜像上
 
 planner 为每个真正可写目标计算 `updateChangeWeight`：比较已经 cast 的 OLD 与 SET 投影，而不是再次执行 SET 表达式，避免 volatile assignment 被求值两次。权重为 0 或 1，在每目标去重、outer join NULL 过滤和 CHECK 之后计数，位置在 writer 向 index/S3 fan-out 之前。
