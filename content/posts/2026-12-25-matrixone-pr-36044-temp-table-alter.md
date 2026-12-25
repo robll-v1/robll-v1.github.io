@@ -25,6 +25,10 @@ COPY ALTER 使用独立的临时物理名，内部 DROP 明确写成 `DROP TEMPO
 
 RENAME COLUMN 仍按 table ID 更新 `mo_catalog.mo_indexes`，包括可见 primary key 元数据，所以 `SHOW INDEX` 不会保留旧列名。临时 FOREIGN KEY、partition 和跨数据库 rename 仍被拒绝，本次不是“所有 ALTER 均已支持”。
 
+最终白名单还覆盖 ADD/DROP PRIMARY KEY、CHECK、AUTO_INCREMENT 以及列的 ADD/DROP/MODIFY/CHANGE；ALGORITHM/LOCK 只是后续仍需解析的提示，不支持的 option 不会被静默忽略。
+
+COPY 的内部临时物理名使用独立 UUID 前缀，不在已达 SQL 标识符长度上限的逻辑 alias 后直接追加后缀，避免内部名字先被截断再发生映射错乱。
+
 ## RENAME TO 还是一笔事务内的双向映射变更
 
 session 同时保存 alias→physical 与 physical→alias。最终 `RenameTempTable` 原子更新两个方向，并按事务记录逆操作；多次重命名在 abort 时倒序恢复，disconnect 再统一清理。COPY 路径先成功发布 alias，再提交 auto-increment allocator 的 restore history，避免重命名失败后无法正确恢复分配器状态。

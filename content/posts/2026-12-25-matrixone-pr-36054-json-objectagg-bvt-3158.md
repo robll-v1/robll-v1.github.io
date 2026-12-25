@@ -16,6 +16,21 @@ Error  ¦  20301  ¦  invalid input: json_objectagg key cannot be NULL
 
 [issue #30531](https://github.com/matrixorigin/matrixone/issues/30531) 报告的是 MySQL 错误号、SQLSTATE 和消息不兼容，而不只是文案不同。[PR #36054](https://github.com/matrixorigin/matrixone/pull/36054) 则是 `4.2-dev` 上的 **test(bvt) 结果跟进**：它不实现 JSON 聚合，也不改变错误码，只修正已经落后的三行期望。
 
+fixture 中的真实执行顺序同时包含查询、诊断读取和写入控制，不是人为新造的一段错误示例：
+
+```sql
+select d.k, d.j
+from (select k, json_objectagg(object_key, v) as j from c group by k) d
+join b on d.k = b.k where b.v = 1;
+show warnings;
+create table dst(k int, j json);
+insert into dst
+select d.k, d.j
+from (select k, json_objectagg(object_key, v) as j from c group by k) d
+join b on d.k = b.k where b.v = 1;
+select count(*) from dst;
+```
+
 ## 旧结果为什么必然失配
 
 此前的实现跟进已把 NULL member name 对齐为 MySQL `3158`、SQLSTATE `22032`，消息为 `JSON documents may not contain NULL member names.`。但 `agg_pullup_fallible_input.result` 在那次功能 PR 的较早 BVT 之后才进入分支，仍期待旧的 `20301 invalid input`。

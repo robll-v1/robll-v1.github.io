@@ -32,6 +32,10 @@ JSON_ARRAY_INSERT('[1,2]', '$[0]', 3, '$[1]', 4)
 
 SQL `NULL` document/path 使结果为 SQL NULL，NULL value 则插入 JSON `null`。值参数只在路径有效且父数组存在后求值，binary prepared 参数还保留 FLOAT 等原始类型信息，避免全部退化成文本。
 
+SQL NULL document 与 JSON 文本 `'null'` 不能混为一谈：后者是有效 JSON scalar，简单下标的父节点并非数组时按 no-op 返回 `null`，不是 SQL NULL，也不是非法 JSON。
+
+数组重建采用 copy-on-rebuild，不在原 document 上就地覆盖。多对参数传递的是前一次重建结果，批处理中其他行或其他 JSON_ARRAY_APPEND 调用仍应保持自己的输入与诊断。
+
 ## 评审发现：先收集 NULL 路径会吞掉更早的错误
 
 早期实现先收集所有路径，再解析文档。批准前的 request-changes 给出三个反例：
@@ -48,9 +52,9 @@ JSON_ARRAY_INSERT('not-json',NULL,1)     候选 NULL，MySQL 3141
 
 ## 验证数字必须按来源拆开
 
-PR body 报告作者在四个相关包执行 `-race -count=5`，记录 103,140 个通过事件；embedded MySQL wire 回归另报告 125 个 race 事件和 75 个普通事件，覆盖多字节类型参数、NULL、错误优先级和 `JSON_ARRAY_APPEND` 控制。这些是作者自测，不是独立 QA。
+PR body 报告作者在四个相关包执行 `-race -count=5`，记录 103,140 个通过事件；embedded MySQL wire 回归另报告 125 个 race 事件和 75 个普通事件，覆盖 binary prepared FLOAT 参数、NULL、错误优先级和 `JSON_ARRAY_APPEND` 控制。这些是作者自测，不是独立 QA。
 
-批准评审记录其核对 head 的 [Required CI job](https://github.com/matrixorigin/matrixone/actions/runs/51632636724/job/159709309007) 通过；评审自身的增量证据是源码检查和离线控制，没有独立 native 执行或升级排练。最终 head 之后还有分支同步，不能把上述 job 写成合并提交的重新实测。
+批准评审记录其核对 head 的 [Required CI job](https://github.com/matrixorigin/matrixone/actions/runs/51632636724/job/159709309007) 通过；评审自身的增量证据是源码检查和离线控制，没有独立 native 执行或升级排练。批准 head 之后最终 head 还同步过分支，不能把上述 job 写成合并提交的重新实测。
 
 合并后作者在 issue 只留下“可进行 4.2-dev QA”的交接，#28033 仍因其他 JSON API 保持打开。未见针对这次回填的独立 QA 结果，也没有大数据量性能、真实滚动升级或所有 MySQL 点版本的差分证据。
 

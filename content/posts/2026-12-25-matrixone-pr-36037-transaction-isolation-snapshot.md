@@ -30,6 +30,16 @@ SELECT @@transaction_isolation;
 
 `setTransactionCharacteristics` 统一遍历 isolation 与 access mode。无作用域的 NEXT 设置只保留下一事务，在活动事务中返回 MySQL `1568/25001`；SESSION/GLOBAL 更新后续事务默认值，GLOBAL 无条件经过角色权限检查。别名先规范化，失败时不能先发布另一半状态。
 
+这也意味着 NEXT 不能靠紧接着读取 session 变量来验收：
+
+```sql
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SELECT @@transaction_isolation;  -- 仍显示 session 默认，不代表 pending 丢失
+START TRANSACTION;               -- 这一次事务才消费 RC
+```
+
+中间的标量查询可以经过 session workspace，但不能把一次性特征吃掉；真正的快照检查必须发生在事务启动之后。
+
 创建事务时，显式 READ COMMITTED 通过 `WithTxnIsolation(RC)` 进入 operator；REPEATABLE READ 使用 `WithRepeatableReads()`，在 RC 集群保留 current-read lock retry，在 SI 集群保留 SI。`AND CHAIN` 同时继承 read-only 与 snapshot，而不是只继承读写模式。
 
 pending isolation 与 pending access mode 一起经过临时 workspace，只有真正消费事务特征的 plan 才清除。新会话读取持久化 global isolation，并同步旧 `tx_isolation` catalog 名；迁移快照分别保存 explicit 与 implicit 值，使显式覆盖优先、隐式会话不被目标 CN 的新全局值悄悄改写。

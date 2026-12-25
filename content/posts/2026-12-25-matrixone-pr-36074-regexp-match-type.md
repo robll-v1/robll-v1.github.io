@@ -54,7 +54,7 @@ REPLACE:  Abc X   -> X X
 
 PR body 报告作者 focused 五包 race 4,400 次、完整四包 race 5,799 次，embedded MySQL wire 在普通和 race 下各 39 次通过；另报告 15 个三分支 overload ID 无冲突、两轮同实例 BVT 无残留和静态检查。这些是作者结果。
 
-批准评审记录 [Required CI job](https://github.com/matrixorigin/matrixone/actions/runs/51664591957/job/159793345252) 通过。评审没有 native MatrixOne 复跑，最终 head 在批准后还同步过分支，因此不能把该 job 描述成合并提交上的独立验收。
+批准评审记录 [Required CI job](https://github.com/matrixorigin/matrixone/actions/runs/51681885221/job/159793345252) 通过。评审没有 native MatrixOne 复跑，最终 head 在批准后还同步过分支，因此不能把该 job 描述成合并提交上的独立验收。
 
 未见这次 `4.2-dev` 最终 head 的独立 QA、跨全部 collation/ICU 版本的差分矩阵或 64 MiB 附近生产性能数据；unit conformance 通过也不等于所有 regexp2 fallback 与真实集群编码组合都已现场覆盖。
 

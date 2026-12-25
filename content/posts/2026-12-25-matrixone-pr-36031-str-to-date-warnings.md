@@ -12,6 +12,7 @@ description: "PR #36031 为 STR_TO_DATE 补齐 MySQL 1411/1292 行级诊断，�
 ```sql
 SET SESSION sql_mode = '';
 SELECT STR_TO_DATE('2024-02-30', '%Y-%m-%d');
+SHOW WARNINGS;
 SELECT STR_TO_DATE('2024-01-02xyz', '%Y-%m-%d');
 SHOW WARNINGS;
 ```
@@ -33,6 +34,17 @@ SHOW WARNINGS;
 三个 STR_TO_DATE overload 被标记为 `rowScopedDiagnostics`。这个标记沿表达式 executor 子树传播，常量折叠先用无副作用 probe 试探，出现 warning 就保留表达式到真正执行；runtime-constant、zonemap 和外部扫描准入也不再把这些调用当成可随意提前求值的纯函数。
 
 AND/OR 最终按行维护 remaining mask：AND 遇到确定的 FALSE、OR 遇到确定的 TRUE 才关闭后续分支，NULL 仍遵守 SQL 三值逻辑。planner 同时保留原始 WHERE 合取顺序，并避免 warning-bearing residual predicate 在索引扫描或子查询展开后重复执行。
+
+可以用下面的表达式理解观察点，而不是把整批行当成一个布尔值：
+
+```sql
+SELECT v FROM t
+WHERE keep_row AND STR_TO_DATE(bad_value, '%Y-%m-%d') IS NULL;
+SELECT v FROM t
+WHERE keep_row OR STR_TO_DATE(bad_value, '%Y-%m-%d') IS NOT NULL;
+```
+
+第一式中 `keep_row=false` 的行不应执行右侧解析，第二式中 `keep_row=true` 的行同理；其他行仍须按实际解析结果产生诊断。验证对象因此是每行选择掩码，而不只是整个查询最终的 warning 总数。
 
 ## 评审拦住的不是正确性，而是普通查询的复制放大
 
